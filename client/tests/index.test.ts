@@ -77,7 +77,57 @@ describe("SocketClient", () => {
 
       expect(loadCache).toHaveBeenCalled();
       expect(loadReal).toHaveBeenCalled();
+      expect(socketClient.cacheHydrator.state.value?.mode).toBe("DONE");
+    });
+
+    it("should stay in HYDRATE until loadRealDataFn settles", async () => {
+      let finishRealData!: () => void;
+      const running = socketClient.cacheHydrator.run(
+        async () => {},
+        () => new Promise<void>((resolve) => (finishRealData = resolve)),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
       expect(socketClient.cacheHydrator.state.value?.mode).toBe("HYDRATE");
+
+      finishRealData();
+      await running;
+      expect(socketClient.cacheHydrator.state.value?.mode).toBe("DONE");
+    });
+
+    it("should finish and rethrow when loadRealDataFn rejects", async () => {
+      await expect(
+        socketClient.cacheHydrator.run(
+          async () => {},
+          async () => {
+            throw new Error("refresh failed");
+          },
+        ),
+      ).rejects.toThrow("refresh failed");
+      expect(socketClient.cacheHydrator.state.value?.mode).toBe("DONE");
+    });
+
+    it("should not let an older run end a newer one", async () => {
+      let finishFirstRun!: () => void;
+      const firstRun = socketClient.cacheHydrator.run(
+        async () => {},
+        () => new Promise<void>((resolve) => (finishFirstRun = resolve)),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      let finishSecondCache!: () => void;
+      const secondRun = socketClient.cacheHydrator.run(
+        () => new Promise<void>((resolve) => (finishSecondCache = resolve)),
+        () => {},
+      );
+      finishFirstRun();
+      await firstRun;
+      expect(socketClient.cacheHydrator.state.value?.mode).toBe("LOAD_CACHE");
+
+      finishSecondCache();
+      await secondRun;
+      expect(socketClient.cacheHydrator.state.value?.mode).toBe("DONE");
     });
 
     it("should notify subscribers of every state change", async () => {
@@ -96,7 +146,7 @@ describe("SocketClient", () => {
         () => {},
       );
 
-      expect(modes).toEqual([undefined, "LOAD_CACHE", "HYDRATE"]);
+      expect(modes).toEqual([undefined, "LOAD_CACHE", "HYDRATE", "DONE"]);
     });
   });
 

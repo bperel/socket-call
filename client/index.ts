@@ -175,7 +175,8 @@ const createStore = <T>(initialValue: T): Store<T> => {
 };
 
 export type CacheHydratorState = {
-  mode: "LOAD_CACHE" | "HYDRATE";
+  /** `DONE` once `loadRealDataFn` has settled, whichever calls it made. */
+  mode: "LOAD_CACHE" | "HYDRATE" | "DONE";
   cachedCallsDone: string[];
   hydratedCallsDoneAmount: number;
 };
@@ -259,12 +260,15 @@ export class SocketClient {
     undefined,
   );
 
+  private hydratorRunId = 0;
+
   public cacheHydrator = {
     state: this.hydratorState as ReadonlyStore<CacheHydratorState | undefined>,
     run: async (
       loadCachedDataFn: () => Promise<void>,
-      loadRealDataFn: () => void,
+      loadRealDataFn: () => Promise<void> | void,
     ) => {
+      const runId = ++this.hydratorRunId;
       this.hydratorState.value = {
         mode: "LOAD_CACHE",
         cachedCallsDone: [],
@@ -281,7 +285,17 @@ export class SocketClient {
       };
 
       console.debug("Hydrating...");
-      loadRealDataFn();
+      try {
+        await loadRealDataFn();
+      } finally {
+        // A newer run owns the state now; finishing this one must not end it.
+        if (runId === this.hydratorRunId) {
+          this.hydratorState.value = {
+            ...this.hydratorState.value,
+            mode: "DONE",
+          };
+        }
+      }
     },
   };
 
