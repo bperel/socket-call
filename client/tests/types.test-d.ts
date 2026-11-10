@@ -1,10 +1,16 @@
 import {
-  SocketClient, SocketCallError,
-  type Errorable, type EventError, type SuccessfulEventOutput,
+  SocketClient,
+  SocketCallError,
+  type Errorable,
+  type EventError,
+  type SuccessfulEventOutput,
 } from "../index";
 
 type AuthEvents = {
-  changePassword: (p: { token: string; password: string }) => Promise<
+  changePassword: (p: {
+    token: string;
+    password: string;
+  }) => Promise<
     Errorable<{ jwt: string }, "Invalid token" | "Password too short">
   >;
 };
@@ -20,8 +26,10 @@ auth.changePassword({ token: "t", password: "p" }).then((r) => {
 // 2. .catch() keeps the literal union; exhaustive switch proven by `never`
 auth.changePassword({ token: "t", password: "p" }).catch((e) => {
   switch (e.error) {
-    case "Invalid token": return 1;
-    case "Password too short": return 2;
+    case "Invalid token":
+      return 1;
+    case "Password too short":
+      return 2;
   }
   const exhaustive: never = e.error;
   return exhaustive;
@@ -90,12 +98,18 @@ async function viaTryCatch() {
 void viaTryCatch;
 
 // 9. modifiers: _timeout adds TIMEOUT to the rejection, in either chain order
-auth._timeout(1000)._cache(false).changePassword({ token: "t", password: "p" })
+auth
+  ._timeout(1000)
+  ._cache(false)
+  .changePassword({ token: "t", password: "p" })
   .catch((e) => {
     const known: "Invalid token" | "Password too short" | "TIMEOUT" = e.error;
     return known;
   });
-auth._cache({ ttl: 1000 })._timeout(1000).changePassword({ token: "t", password: "p" })
+auth
+  ._cache({ ttl: 1000 })
+  ._timeout(1000)
+  .changePassword({ token: "t", password: "p" })
   .catch((e) => {
     const known: "Invalid token" | "Password too short" | "TIMEOUT" = e.error;
     return known;
@@ -107,12 +121,17 @@ auth.changePassword({ token: "t", password: "p" }).catch((e) => {
 });
 
 // 10. _cache takes the namespace cache keys, each optional
-auth._cache({ ttl: (event, args) => (event === "changePassword" ? args.length : 0) });
+auth._cache({
+  ttl: (event, args) => (event === "changePassword" ? args.length : 0),
+});
 // @ts-expect-error `true` is not an override: only `false` or settings
 auth._cache(true);
 
 // 11. _volatile does not wait for anything
-const fired: void = auth._volatile.changePassword({ token: "t", password: "p" });
+const fired: void = auth._volatile.changePassword({
+  token: "t",
+  password: "p",
+});
 void fired;
 
 // 12. trailing optional arguments can be left out, and there is no options arg anymore
@@ -130,7 +149,9 @@ type ServerSent = {
   showReminder: (message: string) => void;
   askConfirmation: (question: string) => boolean;
 };
-const user = new SocketClient("wss://x").addNamespace<EntryEvents, ServerSent>("/u");
+const user = new SocketClient("wss://x").addNamespace<EntryEvents, ServerSent>(
+  "/u",
+);
 user.showReminder = (message) => {
   const m: string = message;
   return m.length; // a void event ignores whatever the listener returns
@@ -139,3 +160,11 @@ user.askConfirmation = async (question) => question.length > 0;
 // @ts-expect-error the server expects a boolean answer
 user.askConfirmation = () => "yes";
 user.showReminder = undefined;
+
+// 14. `_`-prefixed names belong to the namespace, so events cannot use them
+const client = new SocketClient("wss://x");
+// @ts-expect-error `_timeout` is a modifier, not an event
+client.addNamespace<{ _timeout: () => Promise<void> }>("/r");
+// @ts-expect-error server-sent events cannot use a reserved name either
+client.addNamespace<EntryEvents, { _socket: () => void }>("/r");
+client.addNamespace<{ under_score: () => Promise<void> }>("/r");

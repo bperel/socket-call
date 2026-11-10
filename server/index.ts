@@ -26,6 +26,9 @@ type EventsMap = {
   [event: string]: (...args: any[]) => any;
 };
 
+/** `_`-prefixed names are the emitters' own properties, so no event may use one. */
+type WithoutReservedNames = { [K in `_${string}`]?: never };
+
 type ServerSentEndEvents<Events extends { [event: string]: any }> = {
   [K in keyof Events & string as `${K}End`]: Events[K];
 };
@@ -146,7 +149,13 @@ const createEmitter = (
     },
   );
 
-const getProxy = <S extends Socket, EmitEvents extends EventsMap>(socket: S) =>
+/** The `services` that handlers receive, built for any socket: to reuse handlers outside of a socket event. */
+export const getSocketServices = <
+  S extends Socket,
+  EmitEvents extends EventsMap,
+>(
+  socket: S,
+) =>
   createEmitter(() => socket as unknown as Operator, {
     _socket: socket,
     _broadcast: createEmitter(() => socket.broadcast as unknown as Operator),
@@ -155,36 +164,6 @@ const getProxy = <S extends Socket, EmitEvents extends EventsMap>(socket: S) =>
 
 export type ServerSentStartEndEvents<Events extends { [event: string]: any }> =
   Events & ServerSentEndEvents<Events>;
-
-export type EmitTarget = {
-  emit: (event: string, ...args: any[]) => unknown;
-};
-
-/**
- * Build a typed proxy that emits server-sent events through any
- * {@link EmitTarget}, without needing a live client connection. Use it to emit
- * from HTTP handlers, background workers, or any code that has an `io`/emitter
- * but no per-socket `services` object.
- *
- * Pass an optional `socket` to also expose it as `_socket` on the returned
- * proxy — useful when handlers reused across a socket path and an out-of-band
- * path (e.g. an HTTP upload) read state from `_socket.data`. When provided, the
- * return type gains `_socket` via {@link NamespaceProxyTarget}.
- */
-export const getServerSentEvents = <EmitEvents extends EventsMap, S = never>(
-  target: EmitTarget,
-  socket?: S,
-): [S] extends [never] ? EmitEvents : NamespaceProxyTarget<S, EmitEvents> =>
-  new Proxy({} as EmitEvents, {
-    get: <EventName extends keyof EmitEvents & string>(
-      _: never,
-      prop: EventName | "_socket",
-    ) =>
-      socket !== undefined && prop === "_socket"
-        ? socket
-        : (...args: Parameters<EmitEvents[EventName]>) =>
-            target.emit(prop, ...args),
-  }) as [S] extends [never] ? EmitEvents : NamespaceProxyTarget<S, EmitEvents>;
 
 type Issue = { message: string; path?: readonly unknown[] };
 
@@ -227,15 +206,16 @@ const toErrorPayload = (e: unknown): EventErrorPayload =>
 export const useSocketEvents = <
   ListenEvents extends (
     services: NamespaceProxyTarget<Socket, EmitEvents>,
-  ) => AsyncEventsMap,
-  EmitEvents extends EventsMap = EventsMap,
+  ) => AsyncEventsMap & WithoutReservedNames,
+  EmitEvents extends EventsMap & WithoutReservedNames = EventsMap &
+    WithoutReservedNames,
 >(
   endpoint: Parameters<Server["of"]>[0],
   options: {
     listenEvents: ListenEvents;
     /** Called for every handler failure, before the error payload is acked. */
     onEventError?: (eventName: string, error: unknown) => void;
-    middlewares: ((
+    middlewares?: ((
       services: NamespaceProxyTarget<Socket, EmitEvents>,
       next: (err?: ExtendedError) => void,
     ) => void)[];
@@ -244,15 +224,15 @@ export const useSocketEvents = <
   /** Wires the namespace, and returns an emitter for use outside of any handler. */
   server: (io: Server): BroadcastEmitter<EmitEvents> => {
     const namespace = io.of(endpoint);
-    for (const middleware of options?.middlewares ?? []) {
+    for (const middleware of options.middlewares ?? []) {
       namespace.use((socket, next) => {
-        middleware(getProxy<typeof socket, EmitEvents>(socket), next);
+        middleware(getSocketServices<typeof socket, EmitEvents>(socket), next);
       });
     }
 
     namespace.on("connection", (socket) => {
       const socketEventImplementations = options.listenEvents(
-        getProxy<typeof socket, EmitEvents>(socket),
+        getSocketServices<typeof socket, EmitEvents>(socket),
       );
       for (const eventName in socketEventImplementations) {
         socket.on(eventName, async (...args: unknown[]) => {
@@ -288,6 +268,8 @@ export const useSocketEvents = <
   },
   client: {
     emitEvents: {} as ReturnType<ListenEvents>,
+    listenEvents: {} as EmitEvents,
+    /** @deprecated Renamed to `listenEvents`. */
     listenEventsInterfaces: {} as EmitEvents,
   },
 });

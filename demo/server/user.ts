@@ -102,9 +102,8 @@ const { client, server } = useSocketEvents<
   UserServerSentEvents
 >(namespaces.USER, {
   listenEvents,
-  middlewares: [],
 });
 
 export { client, server };
 export type ClientEmitEvents = (typeof client)["emitEvents"];
-export type ClientListenEvents = (typeof client)["listenEventsInterfaces"];
+export type ClientListenEvents = (typeof client)["listenEvents"];

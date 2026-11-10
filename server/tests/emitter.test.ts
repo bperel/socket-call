@@ -1,6 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import type { Server } from "socket.io";
-import { type NamespaceProxyTarget, useSocketEvents } from "../index";
+import {
+  getSocketServices,
+  type NamespaceProxyTarget,
+  useSocketEvents,
+} from "../index";
 
 type EmitEvents = {
   notify: (message: string) => void;
@@ -175,6 +179,16 @@ describe("server-sent events", () => {
     namespaceEmitter._to("user:1").notify("hi");
 
     expect(log[0].path).toEqual(["namespace", "to(user:1)"]);
+  });
+
+  it("builds the same services for a socket outside of a connection", () => {
+    const { log, socket } = connect();
+    const services = getSocketServices<any, EmitEvents>(socket);
+
+    services._broadcast.notify("hi");
+
+    expect(services._socket).toBe(socket);
+    expect(log[0].path).toEqual(["broadcast"]);
   });
 
   it("exposes the socket and is not mistaken for a thenable", () => {

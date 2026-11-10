@@ -1,6 +1,7 @@
 import type { Socket } from "socket.io";
 import * as v from "valibot";
 import {
+  getSocketServices,
   type NamespaceProxyTarget,
   useSocketEvents,
   VALIDATION_ERROR,
@@ -308,3 +309,31 @@ const fromServer: Promise<boolean[]> = ackServer(io)
   ._timeout(1000)
   .askConfirmation("?");
 void fromServer;
+
+// 12. middlewares are optional, and `_`-prefixed names are reserved
+useSocketEvents<() => { ping: () => Promise<string> }>("/a", {
+  listenEvents: () => ({ ping: async () => "pong" }),
+});
+// @ts-expect-error `_timeout` is a modifier, not an event
+useSocketEvents<() => { _timeout: () => Promise<string> }>("/b", {
+  listenEvents: () => ({ _timeout: async () => "nope" }),
+});
+// @ts-expect-error server-sent events cannot use a reserved name either
+useSocketEvents<() => {}, { _socket: () => void }>("/c", {
+  listenEvents: () => ({}),
+});
+
+// 13. getSocketServices builds the same services as a connection does
+declare const socket: Socket;
+const services = getSocketServices<Socket, AckEvents>(socket);
+const viaServices: Promise<boolean[]> = services._broadcast
+  ._timeout(1000)
+  .askConfirmation("?");
+void viaServices;
+
+// 14. listenEvents is the new name of listenEventsInterfaces
+const { client: renamed } = useSocketEvents<() => {}, AckEvents>("/d", {
+  listenEvents: () => ({}),
+});
+const listened: AckEvents = renamed.listenEvents;
+void listened;

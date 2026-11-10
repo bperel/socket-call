@@ -1,4 +1,9 @@
-import { io, type Socket } from "socket.io-client";
+import {
+  io,
+  type ManagerOptions,
+  type Socket,
+  type SocketOptions,
+} from "socket.io-client";
 
 export type ScopedError<ErrorKey extends string = string> = {
   error: ErrorKey;
@@ -102,11 +107,6 @@ export interface SocketCacheStorage {
 const getFreshness = (
   entry: SocketCacheEntry,
 ): "fresh" | "stale" | "expired" => {
-  // Entries written through axios-cache-interceptor wrap the payload in an
-  // HTTP response and carry a `state`: serving them would return the wrapper.
-  if ("state" in entry) {
-    return "expired";
-  }
   const expiresAt = entry.createdAt + entry.ttl;
   const now = Date.now();
   if (now < expiresAt) {
@@ -181,6 +181,18 @@ export type CacheHydratorState = {
 
 type StringKeyOf<T> = keyof T & string;
 
+/** `_`-prefixed names are the namespace's own properties, so no event may use one. */
+type WithoutReservedNames = { [K in `_${string}`]?: never };
+
+export type Logger = Pick<Console, "debug" | "info" | "warn" | "error">;
+
+export type SocketClientOptions = {
+  /** Passed to socket.io's `io()` for every namespace, over socket-call's defaults. */
+  socketOptions?: Partial<ManagerOptions & SocketOptions>;
+  /** Defaults to `console`. */
+  logger?: Logger;
+};
+
 /** `error` of the rejection of a call made through `_timeout(ms)` that got no answer in time. */
 export const TIMEOUT_ERROR = "TIMEOUT";
 
@@ -195,6 +207,8 @@ type ServerSentEventsMap = Record<string, (...args: any[]) => any>;
 type NamespaceProxyTargetInternal<Events extends EventsMap> = {
   _socket: Socket | undefined;
   _connect: () => void;
+  /** Calls still waiting without a `_timeout` never settle once disconnected. */
+  _disconnect: () => void;
   _ongoingCalls: ReadonlyStore<string[]>;
   /** Emits without an ack, and socket.io may drop the event: nothing to wait for. */
   _volatile: {
@@ -284,7 +298,15 @@ export const stringifyEventParameters = (args: JsonValue[]): string => {
 };
 
 export class SocketClient {
-  constructor(private socketRootUrl: string) {}
+  constructor(
+    private socketRootUrl: string,
+    private options: SocketClientOptions = {},
+  ) {}
+
+  // Field initializers may run before parameter properties are assigned, so `options` is read lazily.
+  private get logger(): Logger {
+    return this.options.logger ?? console;
+  }
 
   private hydratorState = createStore<CacheHydratorState | undefined>(
     undefined,
@@ -305,7 +327,7 @@ export class SocketClient {
         hydratedCallsDoneAmount: 0,
       };
 
-      console.debug("loading cache...");
+      this.logger.debug("loading cache...");
       await loadCachedDataFn();
 
       this.hydratorState.value = {
@@ -314,7 +336,7 @@ export class SocketClient {
         hydratedCallsDoneAmount: 0,
       };
 
-      console.debug("Hydrating...");
+      this.logger.debug("Hydrating...");
       try {
         await loadRealDataFn();
       } finally {
@@ -347,50 +369,59 @@ export class SocketClient {
     namespace: string,
     _eventName?: string,
   ) => {
-    console.error(`${namespace}: connect_error: ${e}`);
+    this.logger.error(`${namespace}: connect_error: ${e}`);
   };
   public onConnected = (namespace: string) => {
-    console.info(`${namespace}: connected`);
+    this.logger.info(`${namespace}: connected`);
   };
 
   public addNamespace<
-    Events extends EventsMap,
-    ServerSentEvents extends ServerSentEventsMap = Record<string, never>,
+    Events extends EventsMap & WithoutReservedNames,
+    ServerSentEvents extends ServerSentEventsMap & WithoutReservedNames =
+      Record<string, never>,
   >(
     namespaceName: string,
     namespaceOptions: {
-      onConnectError?: (e: Error, namespace: string) => void;
+      onConnectError?: (
+        e: Error,
+        namespace: string,
+        eventName?: string,
+      ) => void;
       onConnected?: (namespace: string) => void;
 
       session?: {
         getToken: () => Promise<string | null | undefined>;
-        clearSession: () => Promise<void> | void;
-        sessionExists: () => Promise<boolean>;
       };
       cache?: SocketCacheOptions<Events> & {
         disableCache?: (eventName: StringKeyOf<Events>) => boolean;
       };
+      /** Merged over the client's `socketOptions`. */
+      socketOptions?: Partial<ManagerOptions & SocketOptions>;
     } = {},
   ): NamespaceProxyTarget<Events, ServerSentEvents> {
     const { session, cache } = namespaceOptions;
+    const logger = this.logger;
     let socket: Socket | undefined;
 
     let isOffline: boolean | undefined;
 
     const ongoingCalls = createStore<string[]>([]);
 
+    // Calls that went past the cache, for `onConnectError` to name the one left without data.
+    const networkCalls: string[] = [];
+
     // Kept here so that listeners assigned before the socket exists are not lost.
     const listeners = new Map<string, (...args: unknown[]) => Promise<void>>();
 
     const connect = () => {
-      console.log("connect");
-      console.log(
+      logger.info(
         `connecting to ${namespaceName} at ${new Date().toISOString()}`,
       );
+      const socketOptions = {
+        ...this.options.socketOptions,
+        ...namespaceOptions.socketOptions,
+      };
       socket = io(this.socketRootUrl + namespaceName, {
-        extraHeaders: {
-          "X-Namespace": namespaceName,
-        },
         timeout: 1000,
         transports: ["websocket"],
         multiplex: false,
@@ -398,28 +429,41 @@ export class SocketClient {
           const token = await session?.getToken();
           cb(token ? { token } : {});
         },
+        ...socketOptions,
+        extraHeaders: {
+          "X-Namespace": namespaceName,
+          ...socketOptions.extraHeaders,
+        },
       })
         .onAny((event, ...args) => {
           if (!["connect", "connect_error"].includes(event)) {
-            console.debug(`${namespaceName}/${event} received`, args);
+            logger.debug(`${namespaceName}/${event} received`, args);
           }
         })
         .on("connect_error", (e) => {
           isOffline = true;
-          console.log("connect_error", namespaceName, e);
-          this.onConnectError(e, namespaceName);
+          const eventName = networkCalls.at(-1);
+          (namespaceOptions.onConnectError ?? this.onConnectError)(
+            eventName && e.message === "websocket error"
+              ? { message: "offline_no_cache", name: "offline_no_cache" }
+              : e,
+            namespaceName,
+            eventName,
+          );
         })
         .on("connect", () => {
           isOffline = false;
-          console.log(
-            `connected to ${namespaceName} at ${new Date().toISOString()}`,
-          );
-
-          this.onConnected(namespaceName);
+          (namespaceOptions.onConnected ?? this.onConnected)(namespaceName);
         });
       for (const [event, listener] of listeners) {
         socket.on(event, listener);
       }
+    };
+
+    const disconnect = () => {
+      socket?.disconnect();
+      socket = undefined;
+      isOffline = undefined;
     };
 
     const wrapListener =
@@ -435,7 +479,7 @@ export class SocketClient {
           ack?.(answer);
         } catch (e) {
           // Not acked: the server is waiting with a timeout and rejects on its own.
-          console.error(`${namespaceName}/${event} listener threw`, e);
+          logger.error(`${namespaceName}/${event} listener threw`, e);
         }
       };
 
@@ -454,11 +498,11 @@ export class SocketClient {
       const eventConsoleString = `${namespaceName}/${shortEventConsoleString}`;
       const debugCall = async (post: boolean = false, cached = false) => {
         if (cached) {
-          console.debug(`${eventConsoleString} served from cache`);
+          logger.debug(`${eventConsoleString} served from cache`);
           return;
         }
         const token = post ? undefined : await session?.getToken();
-        console.debug(
+        logger.debug(
           `${eventConsoleString} ${
             post
               ? `responded in ${Date.now() - startTime}ms`
@@ -509,22 +553,8 @@ export class SocketClient {
         }
       }
 
-      socket!.on("connect_error", (e) => {
-        isOffline = true;
-
-        this.onConnectError(
-          e.message === "websocket error"
-            ? {
-                message: "offline_no_cache",
-                name: "offline_no_cache",
-              }
-            : e,
-          namespaceName,
-          eventName,
-        );
-      });
-
       ongoingCalls.value = ongoingCalls.value.concat(shortEventConsoleString);
+      networkCalls.push(eventName);
       try {
         await debugCall();
         let data;
@@ -535,7 +565,11 @@ export class SocketClient {
             ? socket!.emitWithAck(eventName, ...args)
             : socket!.timeout(flags.timeout).emitWithAck(eventName, ...args));
         } catch (e) {
-          if (flags.timeout !== undefined) {
+          // A disconnection rejects timed calls too, with another message.
+          if (
+            flags.timeout !== undefined &&
+            (e as Error)?.message === "operation has timed out"
+          ) {
             throw new SocketCallError(namespaceName, eventName, {
               error: TIMEOUT_ERROR,
             });
@@ -560,7 +594,7 @@ export class SocketClient {
             });
           } catch (e) {
             // e.g. a full localStorage: the call itself already succeeded.
-            console.warn(`${eventConsoleString} could not be cached`, e);
+            logger.warn(`${eventConsoleString} could not be cached`, e);
           }
         }
         this.countHydratedCall(eventConsoleString);
@@ -569,6 +603,7 @@ export class SocketClient {
         ongoingCalls.value = ongoingCalls.value.filter(
           (ongoingCall) => ongoingCall !== shortEventConsoleString,
         );
+        networkCalls.splice(networkCalls.lastIndexOf(eventName), 1);
       }
     };
 
@@ -633,6 +668,8 @@ export class SocketClient {
             return socket;
           case "_connect":
             return connect;
+          case "_disconnect":
+            return disconnect;
           case "_ongoingCalls":
             return ongoingCalls;
           case "_volatile":

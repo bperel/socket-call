@@ -31,6 +31,7 @@ const mockSocket = {
     emitWithAck: jest.fn().mockResolvedValue({ data: "test" }),
     timeout: jest.fn().mockReturnThis(),
     volatile: { emit: jest.fn() },
+    disconnect: jest.fn(),
   })),
 };
 
@@ -184,8 +185,6 @@ describe("SocketClient", () => {
         {
           session: {
             getToken: jest.fn().mockResolvedValue(mockToken),
-            clearSession: jest.fn(),
-            sessionExists: jest.fn().mockResolvedValue(true),
           },
         },
       );
@@ -284,9 +283,11 @@ describe("SocketClient", () => {
             ).toEqual(['test-namespace/testEvent("arg2")']);
           }),
         () => {
-          expect(
-            socketClient.cacheHydrator.state.value?.cachedCallsDone,
-          ).toEqual([]);
+          // Kept while hydrating: it is what hydratedCallsDoneAmount counts against.
+          expect(socketClient.cacheHydrator.state.value).toMatchObject({
+            mode: "HYDRATE",
+            cachedCallsDone: ['test-namespace/testEvent("arg2")'],
+          });
         },
       );
     });
@@ -521,24 +522,6 @@ describe("SocketClient", () => {
 
   describe("cache storage", () => {
     const cacheKey = 'test-namespace/testEvent ["arg1"]';
-
-    it("should refetch and drop entries left behind by axios-cache-interceptor", async () => {
-      const storage = createStorage();
-      await storage.setItem(cacheKey, {
-        state: "cached",
-        createdAt: Date.now(),
-        ttl: 60_000,
-        data: { data: "cached", headers: {}, status: 200, statusText: "OK" },
-      });
-      const removeSpy = jest.spyOn(storage, "removeItem");
-      const namespace = socketClient.addNamespace<ClientEvents>(
-        "test-namespace",
-        { cache: { ttl: 60_000, storage } },
-      );
-
-      expect(await namespace.testEvent("arg1")).toEqual({ data: "test" });
-      expect(removeSpy).toHaveBeenCalledWith(cacheKey);
-    });
 
     it("should still resolve the call when the cache write fails", async () => {
       const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
@@ -853,6 +836,174 @@ describe("SocketClient", () => {
       expect(ack).not.toHaveBeenCalled();
       expect(errorSpy).toHaveBeenCalled();
       errorSpy.mockRestore();
+    });
+  });
+
+  describe("connection", () => {
+    /** The handler the namespace registered for a socket event. */
+    const handlerOf = (socket: unknown, event: string) =>
+      (
+        socket as { on: { mock: { calls: [string, Function][] } } }
+      ).on.mock.calls
+        .filter(([name]) => name === event)
+        .map(([, handler]) => handler);
+
+    it("should pass socket options over the defaults, namespace ones last", () => {
+      const client = new SocketClient("http://test.com/", {
+        socketOptions: {
+          transports: ["polling"],
+          path: "/client",
+          extraHeaders: { "X-App": "demo" },
+        },
+      });
+      const namespace = client.addNamespace<ClientEvents>("test-namespace", {
+        socketOptions: { path: "/namespace" },
+      });
+
+      namespace._connect();
+
+      expect(mockSocket.io).toHaveBeenLastCalledWith(
+        "http://test.com/test-namespace",
+        expect.objectContaining({
+          timeout: 1000,
+          transports: ["polling"],
+          path: "/namespace",
+          extraHeaders: { "X-Namespace": "test-namespace", "X-App": "demo" },
+        }),
+      );
+    });
+
+    it("should log through the given logger only", async () => {
+      const logger = {
+        debug: jest.fn(),
+        info: jest.fn(),
+        warn: jest.fn(),
+        error: jest.fn(),
+      };
+      // Earlier tests leave their console spies in place, with their calls.
+      const consoleSpies = (["log", "debug", "info"] as const).map((level) =>
+        jest.spyOn(console, level).mockClear(),
+      );
+      const namespace = new SocketClient("http://test.com/", {
+        logger,
+      }).addNamespace<ClientEvents>("test-namespace");
+
+      await namespace.testEvent("arg1");
+
+      expect(logger.info).toHaveBeenCalled();
+      expect(logger.debug).toHaveBeenCalled();
+      for (const spy of consoleSpies) {
+        expect(spy).not.toHaveBeenCalled();
+        spy.mockRestore();
+      }
+    });
+
+    it("should register a single connect_error handler, however many calls", async () => {
+      const namespace =
+        socketClient.addNamespace<ClientEvents>("test-namespace");
+
+      await namespace.testEvent("arg1");
+      await namespace.testEvent("arg2");
+      await namespace.testEvent("arg3");
+
+      expect(handlerOf(namespace._socket, "connect_error")).toHaveLength(1);
+    });
+
+    it("should prefer the namespace's connection callbacks", () => {
+      const onConnectError = jest.fn();
+      const onConnected = jest.fn();
+      const clientOnConnected = jest.fn();
+      socketClient.onConnected = clientOnConnected;
+      const namespace = socketClient.addNamespace<ClientEvents>(
+        "test-namespace",
+        { onConnectError, onConnected },
+      );
+      namespace._connect();
+
+      handlerOf(namespace._socket, "connect")[0]();
+      handlerOf(namespace._socket, "connect_error")[0](new Error("down"));
+
+      expect(onConnected).toHaveBeenCalledWith("test-namespace");
+      expect(clientOnConnected).not.toHaveBeenCalled();
+      expect(onConnectError).toHaveBeenCalledWith(
+        new Error("down"),
+        "test-namespace",
+        undefined,
+      );
+    });
+
+    it("should report offline_no_cache for the call left without data", () => {
+      const onConnectError = jest.fn();
+      mock.module("socket.io-client", () => ({
+        io: jest.fn(() => {
+          const socket = {
+            on: jest.fn(() => socket),
+            onAny: jest.fn(() => socket),
+            emitWithAck: jest.fn(() => new Promise(() => {})),
+          };
+          return socket;
+        }),
+      }));
+      const namespace = new SocketClient(
+        "http://test.com/",
+      ).addNamespace<ClientEvents>("test-namespace", { onConnectError });
+
+      void namespace.testEvent("arg1");
+
+      return Promise.resolve().then(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        handlerOf(namespace._socket, "connect_error")[0](
+          new Error("websocket error"),
+        );
+        expect(onConnectError).toHaveBeenCalledWith(
+          { message: "offline_no_cache", name: "offline_no_cache" },
+          "test-namespace",
+          "testEvent",
+        );
+      });
+    });
+
+    it("should disconnect, then reconnect with the same listeners", () => {
+      const namespace = socketClient.addNamespace<
+        ClientEvents,
+        { showReminder: (message: string) => void }
+      >("test-namespace");
+      namespace.showReminder = () => {};
+      namespace._connect();
+      const first = namespace._socket!;
+
+      namespace._disconnect();
+
+      expect(first.disconnect).toHaveBeenCalled();
+      expect(namespace._socket).toBeUndefined();
+
+      namespace._connect();
+
+      expect(namespace._socket).not.toBe(first);
+      expect(handlerOf(namespace._socket, "showReminder")).toHaveLength(1);
+    });
+
+    it("should not report a disconnection as a timeout", async () => {
+      const disconnected = new Error("socket has been disconnected");
+      mock.module("socket.io-client", () => ({
+        io: jest.fn(() => {
+          const socket = {
+            on: jest.fn(() => socket),
+            onAny: jest.fn(() => socket),
+            timeout: jest.fn(() => ({
+              emitWithAck: jest.fn().mockRejectedValue(disconnected),
+            })),
+          };
+          return socket;
+        }),
+      }));
+      const namespace = new SocketClient(
+        "http://test.com/",
+      ).addNamespace<ClientEvents>("test-namespace");
+
+      await expect(namespace._timeout(1000).testEvent("arg1")).rejects.toBe(
+        disconnected,
+      );
     });
   });
 
