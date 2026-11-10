@@ -88,3 +88,54 @@ async function viaTryCatch() {
   }
 }
 void viaTryCatch;
+
+// 9. modifiers: _timeout adds TIMEOUT to the rejection, in either chain order
+auth._timeout(1000)._cache(false).changePassword({ token: "t", password: "p" })
+  .catch((e) => {
+    const known: "Invalid token" | "Password too short" | "TIMEOUT" = e.error;
+    return known;
+  });
+auth._cache({ ttl: 1000 })._timeout(1000).changePassword({ token: "t", password: "p" })
+  .catch((e) => {
+    const known: "Invalid token" | "Password too short" | "TIMEOUT" = e.error;
+    return known;
+  });
+auth.changePassword({ token: "t", password: "p" }).catch((e) => {
+  // @ts-expect-error without _timeout there is no TIMEOUT
+  if (e.error === "TIMEOUT") return 1;
+  return 0;
+});
+
+// 10. _cache takes the namespace cache keys, each optional
+auth._cache({ ttl: (event, args) => (event === "changePassword" ? args.length : 0) });
+// @ts-expect-error `true` is not an override: only `false` or settings
+auth._cache(true);
+
+// 11. _volatile does not wait for anything
+const fired: void = auth._volatile.changePassword({ token: "t", password: "p" });
+void fired;
+
+// 12. trailing optional arguments can be left out, and there is no options arg anymore
+type EntryEvents = {
+  createEntry: (position: number, parentId?: number) => Promise<number>;
+};
+const entries = new SocketClient("wss://x").addNamespace<EntryEvents>("/e");
+entries.createEntry(3);
+entries.createEntry(3, 7);
+// @ts-expect-error the trailing { disableCache } argument is gone
+entries.createEntry(3, 7, { disableCache: true });
+
+// 13. listeners: parameters inferred, ack answers checked, removable
+type ServerSent = {
+  showReminder: (message: string) => void;
+  askConfirmation: (question: string) => boolean;
+};
+const user = new SocketClient("wss://x").addNamespace<EntryEvents, ServerSent>("/u");
+user.showReminder = (message) => {
+  const m: string = message;
+  return m.length; // a void event ignores whatever the listener returns
+};
+user.askConfirmation = async (question) => question.length > 0;
+// @ts-expect-error the server expects a boolean answer
+user.askConfirmation = () => "yes";
+user.showReminder = undefined;

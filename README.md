@@ -165,6 +165,95 @@ user.showServerMessage = (message) => {
 };
 ```
 
+Listeners can be assigned before or after the connection is made. Assigning
+again replaces the previous listener, and assigning `undefined` removes it.
+
+#### Fire-and-forget, timeouts and volatile
+
+Every call waits for the server's answer, but nothing forces the caller to: to
+fire and forget, call the event without `await`. Add a `.catch` if the event can
+answer with an error, or it surfaces as an unhandled rejection:
+
+```typescript
+user.runProcess().catch(() => {});
+```
+
+A call whose answer is lost would never settle. `_timeout(ms)` makes it reject
+with a `SocketCallError` whose `error` is `TIMEOUT` (exported as
+`TIMEOUT_ERROR`), which joins the typed rejection:
+
+```typescript
+await user._timeout(5000).login(username, password);
+```
+
+`_volatile` emits without waiting for an answer, and lets socket.io drop the
+event when the connection is not ready — for frequent, disposable updates:
+
+```typescript
+user._volatile.cursorMoved(x, y); // returns nothing
+```
+
+`_timeout` and `_cache` (see [Caching](#caching)) chain in any order:
+`user._timeout(5000)._cache(false).getProfile(1)`.
+
+#### Broadcasting and rooms
+
+On the server, `services` emits to the socket that made the call. Its modifiers
+mirror socket.io's, and chain:
+
+```typescript
+const listenEvents = (services: UserServices) => ({
+  joinRoom: async (room: string) => {
+    services._socket.join(room);
+    services._to(room).showServerMessage("Someone joined"); // the room, except this socket
+  },
+  login: async (username: string) => {
+    services._broadcast.showServerMessage(`${username} is here`); // everyone else
+    services._namespace.showServerMessage("Hello all"); // everyone, this socket included
+    services._to("admins")._except("muted")._volatile.showServerMessage("…");
+    return `You are now logged in ${username}!`;
+  },
+});
+```
+
+`server(io)` returns the same emitter for the whole namespace, to emit from
+outside of any handler, for instance from an HTTP route:
+
+```typescript
+const userNamespace = server(io);
+userNamespace._to(`user:${id}`).showServerMessage("Your export is ready");
+```
+
+#### Server → client acks
+
+A server-sent event that declares a return type waits for an answer: the client
+listener's return value. Waiting requires `_timeout(ms)`, and a broadcast
+resolves to one answer per client:
+
+```typescript
+// server
+type UserServerSentEvents = {
+  askConfirmation: (question: string) => boolean;
+};
+
+deleteAccount: (async () => {
+  const confirmed = await services._timeout(30_000).askConfirmation("Sure?");
+  //    ^ boolean
+  const votes = await services._namespace
+    ._timeout(5000)
+    .askConfirmation("Vote?");
+  //    ^ boolean[]
+},
+  // client
+  (user.askConfirmation = async (question) => window.confirm(question)));
+```
+
+The promise rejects when the timeout elapses, which is also what happens when a
+client listener throws: its error is logged client-side and no answer is sent.
+
+`serverSideEmit`, `fetchSockets`, `disconnectSockets` and the other socket.io
+calls have no wrapper: use `services._socket` for them.
+
 #### Caching
 
 Event responses can be cached per namespace. A cache needs a `storage` and a
@@ -204,11 +293,21 @@ event:
 const ttl = (event: string) => (event === "getProfile" ? 60_000 : 5_000);
 ```
 
-Pass `{ disableCache: true }` as an extra last argument to bypass the cache for a
-single call — the argument is stripped before the event is sent:
+`_cache(…)` overrides these settings for a single call. `false` bypasses the
+cache; an object takes the same keys as the namespace `cache` option, each of
+them optional, and is merged over it:
 
 ```typescript
-await user.getProfile(1, { disableCache: true });
+await user._cache(false).getProfile(1);
+await user._cache({ ttl: 60_000 }).getProfile(1);
+// a namespace configured without a cache can still cache one call
+await user._cache({ storage, ttl: 60_000 }).getProfile(1);
+```
+
+To never cache some events of a namespace, pass `disableCache`:
+
+```typescript
+cache: { storage, ttl, disableCache: (event) => event === "getNotifications" },
 ```
 
 A storage is anything implementing `SocketCacheStorage` (`getItem`, `setItem`
@@ -255,3 +354,12 @@ const ongoingCalls = useSyncExternalStore(
 // Svelte: stores are used as-is
 const ongoingCalls = user._ongoingCalls; // then `$ongoingCalls` in markup
 ```
+
+#### Upgrading to 0.13
+
+- The trailing `{ disableCache: true }` argument is gone: an event's last argument
+  is now always sent as-is. Replace `user.getProfile(1, { disableCache: true })`
+  with `user._cache(false).getProfile(1)`.
+- Client listeners of server-sent events are now optional properties, and
+  server-sent events may declare a return type (see
+  [Server → client acks](#server--client-acks)).

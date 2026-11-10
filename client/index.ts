@@ -7,9 +7,7 @@ export type ScopedError<ErrorKey extends string = string> = {
 };
 
 export type Errorable<T, ErrorKey extends string> =
-  | T
-  | { error: ErrorKey; errorDetails?: string }
-  | ScopedError<ErrorKey>;
+  T | { error: ErrorKey; errorDetails?: string } | ScopedError<ErrorKey>;
 
 export type WithoutError<T> = T extends { error: any; errorDetails?: any }
   ? never
@@ -183,42 +181,74 @@ export type CacheHydratorState = {
 
 type StringKeyOf<T> = keyof T & string;
 
-type SpecialProperties = "_socket" | "_connect" | "_ongoingCalls";
+/** `error` of the rejection of a call made through `_timeout(ms)` that got no answer in time. */
+export const TIMEOUT_ERROR = "TIMEOUT";
 
-type NamespaceProxyTargetInternal = {
+export type TimeoutError = ThrownEventError<{ error: typeof TIMEOUT_ERROR }>;
+
+/** Per-call cache settings: `false` bypasses the cache, an object is merged over the namespace's. */
+export type CacheOverride<Events extends EventsMap> =
+  false | Partial<SocketCacheOptions<Events>>;
+
+type ServerSentEventsMap = Record<string, (...args: any[]) => any>;
+
+type NamespaceProxyTargetInternal<Events extends EventsMap> = {
   _socket: Socket | undefined;
   _connect: () => void;
   _ongoingCalls: ReadonlyStore<string[]>;
+  /** Emits without an ack, and socket.io may drop the event: nothing to wait for. */
+  _volatile: {
+    [K in keyof Events]: (...args: Parameters<Events[K]>) => void;
+  };
 };
 
 // The proxy throws any payload carrying an `error` key instead of resolving it,
 // so the error branch moves out of the resolved type and into the rejection type.
-type AddDisableCache<T> = T extends (
+type EventCall<T, ExtraError> = T extends (
   ...args: infer Args
 ) => Promise<infer Return>
   ? (
-      ...args: [...Args, { disableCache: boolean }] | Args
-    ) => EventPromise<WithoutError<Return>, ThrownEventError<Return>>
+      ...args: Args
+    ) => EventPromise<
+      WithoutError<Return>,
+      ThrownEventError<Return> | ExtraError
+    >
   : never;
+
+type AckCalls<Events extends EventsMap, ExtraError = never> = {
+  [K in keyof Events]: EventCall<Events[K], ExtraError>;
+} & {
+  _timeout: (ms: number) => AckCalls<Events, ExtraError | TimeoutError>;
+  _cache: (options: CacheOverride<Events>) => AckCalls<Events, ExtraError>;
+};
+
+// Listeners whose event declares a return value answer the server's ack with it.
+type ServerSentListeners<ServerSentEvents extends ServerSentEventsMap> = {
+  [K in keyof ServerSentEvents]?: (
+    ...args: Parameters<ServerSentEvents[K]>
+  ) => [ReturnType<ServerSentEvents[K]>] extends [void]
+    ? void
+    : MaybePromise<Awaited<ReturnType<ServerSentEvents[K]>>>;
+};
 
 type NamespaceProxyTarget<
   Events extends EventsMap,
-  ServerSentEvents extends Record<string, (...args: any[]) => void> = Record<
-    string,
-    never
-  >,
-> = {
-  [K in keyof Events]: AddDisableCache<Events[K]>;
-} & ServerSentEvents &
-  NamespaceProxyTargetInternal;
+  ServerSentEvents extends ServerSentEventsMap = Record<string, never>,
+> = AckCalls<Events> &
+  ServerSentListeners<ServerSentEvents> &
+  NamespaceProxyTargetInternal<Events>;
+
+type CallFlags<Events extends EventsMap> = {
+  timeout?: number;
+  cache?: CacheOverride<Events>;
+};
+
+/** Keeps the proxies from being mistaken for thenables or iterables. */
+const isEventName = (prop: string | symbol): prop is string =>
+  typeof prop === "string" && prop !== "then";
 
 type JsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | JsonValue[]
-  | { [key: string]: JsonValue };
+  string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
 const formatValue = (obj: JsonValue): JsonValue => {
   if (typeof obj === "string") {
@@ -325,10 +355,7 @@ export class SocketClient {
 
   public addNamespace<
     Events extends EventsMap,
-    ServerSentEvents extends Record<string, (...args: any[]) => void> = Record<
-      string,
-      never
-    >,
+    ServerSentEvents extends ServerSentEventsMap = Record<string, never>,
   >(
     namespaceName: string,
     namespaceOptions: {
@@ -351,6 +378,9 @@ export class SocketClient {
     let isOffline: boolean | undefined;
 
     const ongoingCalls = createStore<string[]>([]);
+
+    // Kept here so that listeners assigned before the socket exists are not lost.
+    const listeners = new Map<string, (...args: unknown[]) => Promise<void>>();
 
     const connect = () => {
       console.log("connect");
@@ -387,164 +417,231 @@ export class SocketClient {
 
           this.onConnected(namespaceName);
         });
+      for (const [event, listener] of listeners) {
+        socket.on(event, listener);
+      }
     };
+
+    const wrapListener =
+      (event: string, listener: (...args: unknown[]) => unknown) =>
+      async (...args: unknown[]) => {
+        // socket.io appends the ack callback when the server waits for an answer.
+        const ack =
+          typeof args.at(-1) === "function"
+            ? (args.pop() as (answer: unknown) => void)
+            : undefined;
+        try {
+          const answer = await listener(...args);
+          ack?.(answer);
+        } catch (e) {
+          // Not acked: the server is waiting with a timeout and rejects on its own.
+          console.error(`${namespaceName}/${event} listener threw`, e);
+        }
+      };
+
+    const call = async (
+      eventName: StringKeyOf<Events>,
+      args: unknown[],
+      flags: CallFlags<Events>,
+    ) => {
+      if (!socket) {
+        connect();
+      }
+      const startTime = Date.now();
+
+      const shortEventConsoleString =
+        `${eventName}(${stringifyEventParameters(args as JsonValue[])})` as const;
+      const eventConsoleString = `${namespaceName}/${shortEventConsoleString}`;
+      const debugCall = async (post: boolean = false, cached = false) => {
+        if (cached) {
+          console.debug(`${eventConsoleString} served from cache`);
+          return;
+        }
+        const token = post ? undefined : await session?.getToken();
+        console.debug(
+          `${eventConsoleString} ${
+            post
+              ? `responded in ${Date.now() - startTime}ms`
+              : `called ${token ? "with token" : "without token"}`
+          } at ${new Date().toISOString()}`,
+        );
+      };
+
+      const mergedCache =
+        flags.cache === false || cache?.disableCache?.(eventName)
+          ? undefined
+          : { ...cache, ...flags.cache };
+      const activeCache =
+        mergedCache?.storage && mergedCache.ttl !== undefined
+          ? (mergedCache as SocketCacheOptions<Events>)
+          : undefined;
+
+      let cacheKey;
+      if (activeCache) {
+        cacheKey = `${namespaceName}/${eventName} ${JSON.stringify(args)}`;
+        const cacheEntry = await activeCache.storage.getItem(cacheKey);
+        const freshness = cacheEntry && getFreshness(cacheEntry);
+        if (freshness === "expired") {
+          await activeCache.storage.removeItem(cacheKey);
+        }
+        // Past `ttl` the entry survives as "stale" for `staleTtl`, which is
+        // only good enough when we cannot reach the server anyway.
+        const mayUseStale =
+          isOffline || this.hydratorState.value?.mode === "LOAD_CACHE";
+        if (
+          cacheEntry &&
+          (freshness === "fresh" || (mayUseStale && freshness === "stale"))
+        ) {
+          debugCall(true, true);
+          const hydratorState = this.hydratorState.value;
+          if (hydratorState?.mode === "LOAD_CACHE") {
+            this.hydratorState.value = {
+              ...hydratorState,
+              cachedCallsDone: [
+                ...hydratorState.cachedCallsDone,
+                eventConsoleString,
+              ],
+            };
+          } else {
+            this.countHydratedCall(eventConsoleString);
+          }
+          return cacheEntry.data as any;
+        }
+      }
+
+      socket!.on("connect_error", (e) => {
+        isOffline = true;
+
+        this.onConnectError(
+          e.message === "websocket error"
+            ? {
+                message: "offline_no_cache",
+                name: "offline_no_cache",
+              }
+            : e,
+          namespaceName,
+          eventName,
+        );
+      });
+
+      ongoingCalls.value = ongoingCalls.value.concat(shortEventConsoleString);
+      try {
+        await debugCall();
+        let data;
+        try {
+          // `timeout()` flags the socket itself: it must be followed by the
+          // emit in the same tick, before another call can consume the flag.
+          data = await (flags.timeout === undefined
+            ? socket!.emitWithAck(eventName, ...args)
+            : socket!.timeout(flags.timeout).emitWithAck(eventName, ...args));
+        } catch (e) {
+          if (flags.timeout !== undefined) {
+            throw new SocketCallError(namespaceName, eventName, {
+              error: TIMEOUT_ERROR,
+            });
+          }
+          throw e;
+        }
+
+        if (data && typeof data === "object" && "error" in data) {
+          throw new SocketCallError(namespaceName, eventName, data);
+        }
+        await debugCall(true);
+        if (activeCache && cacheKey) {
+          try {
+            await activeCache.storage.setItem(cacheKey, {
+              data,
+              createdAt: Date.now(),
+              ttl: resolveDuration(activeCache.ttl, eventName, args),
+              staleTtl:
+                activeCache.staleTtl === undefined
+                  ? undefined
+                  : resolveDuration(activeCache.staleTtl, eventName, args),
+            });
+          } catch (e) {
+            // e.g. a full localStorage: the call itself already succeeded.
+            console.warn(`${eventConsoleString} could not be cached`, e);
+          }
+        }
+        this.countHydratedCall(eventConsoleString);
+        return data;
+      } finally {
+        ongoingCalls.value = ongoingCalls.value.filter(
+          (ongoingCall) => ongoingCall !== shortEventConsoleString,
+        );
+      }
+    };
+
+    const ackProperty = (flags: CallFlags<Events>, eventName: string) => {
+      switch (eventName) {
+        case "_timeout":
+          return (ms: number) => ackCalls({ ...flags, timeout: ms });
+        case "_cache":
+          return (options: CacheOverride<Events>) =>
+            ackCalls({ ...flags, cache: options });
+      }
+      return (...args: unknown[]) =>
+        call(eventName as StringKeyOf<Events>, args, flags);
+    };
+
+    const ackCalls = (flags: CallFlags<Events>): AckCalls<Events, unknown> =>
+      new Proxy({} as AckCalls<Events, unknown>, {
+        get: (_, prop) =>
+          isEventName(prop) ? ackProperty(flags, prop) : undefined,
+      });
+
+    const volatileCalls = new Proxy(
+      {} as NamespaceProxyTargetInternal<Events>["_volatile"],
+      {
+        get: (_, eventName) =>
+          isEventName(eventName)
+            ? (...args: unknown[]) => {
+                if (!socket) {
+                  connect();
+                }
+                socket!.volatile.emit(eventName, ...args);
+              }
+            : undefined,
+      },
+    );
 
     type ProxyTarget = NamespaceProxyTarget<Events, ServerSentEvents>;
 
     return new Proxy({} as ProxyTarget, {
-      set: <EventName extends StringKeyOf<ServerSentEvents>>(
-        _: never,
-        event: EventName,
-        callback: ServerSentEvents[EventName],
-      ) => {
-        socket?.on(event, callback as any);
+      set: (_, event, listener) => {
+        if (typeof event !== "string") {
+          return false;
+        }
+        const previous = listeners.get(event);
+        if (previous) {
+          socket?.off(event, previous);
+          listeners.delete(event);
+        }
+        if (typeof listener === "function") {
+          const wrapped = wrapListener(event, listener);
+          listeners.set(event, wrapped);
+          socket?.on(event, wrapped);
+        }
         return true;
       },
-      get: <
-        EventNameOrSpecialProperty extends
-          | SpecialProperties
-          | StringKeyOf<Events>,
-      >(
-        _: never,
-        eventName: EventNameOrSpecialProperty,
-      ) => {
+      get: (_, eventName) => {
+        if (!isEventName(eventName)) {
+          return undefined;
+        }
         switch (eventName) {
           case "_socket":
-            return socket as ProxyTarget["_socket"];
+            return socket;
           case "_connect":
-            return connect as ProxyTarget["_connect"];
+            return connect;
           case "_ongoingCalls":
-            return ongoingCalls as ProxyTarget["_ongoingCalls"];
+            return ongoingCalls;
+          case "_volatile":
+            return volatileCalls;
           case "__proto__":
           case "toJSON":
-            return null as any;
+            return null;
         }
-
-        type EventParameters = Parameters<Events[EventNameOrSpecialProperty]>;
-
-        return async (
-          ...args:
-            | [...EventParameters, { disableCache: true }]
-            | EventParameters
-        ) => {
-          if (!socket) {
-            connect();
-          }
-          const startTime = Date.now();
-
-          const lastArg = [...args].pop();
-          const disableCache =
-            lastArg &&
-            typeof lastArg === "object" &&
-            "disableCache" in lastArg &&
-            lastArg.disableCache;
-          if (disableCache) {
-            args.pop();
-          }
-
-          const shortEventConsoleString =
-            `${eventName}(${stringifyEventParameters(args)})` as const;
-          const eventConsoleString = `${namespaceName}/${shortEventConsoleString}`;
-          const debugCall = async (post: boolean = false, cached = false) => {
-            const token = await session?.getToken();
-            if (eventName !== "toJSON") {
-              if (cached) {
-                console.debug(`${eventConsoleString} served from cache`);
-              } else {
-                console.debug(
-                  `${eventConsoleString} ${
-                    post
-                      ? `responded in ${Date.now() - startTime}ms`
-                      : `called ${token ? "with token" : "without token"}`
-                  } at ${new Date().toISOString()}`,
-                );
-
-                if (post) {
-                  ongoingCalls.value = ongoingCalls.value.filter(
-                    (call) => call !== shortEventConsoleString,
-                  );
-                } else {
-                  ongoingCalls.value = ongoingCalls.value.concat(
-                    shortEventConsoleString,
-                  );
-                }
-              }
-            }
-          };
-          let cacheKey;
-          if (cache && !disableCache) {
-            cacheKey = `${namespaceName}/${eventName} ${JSON.stringify(args)}`;
-            const cacheEntry = await cache.storage.getItem(cacheKey);
-            const freshness = cacheEntry && getFreshness(cacheEntry);
-            if (freshness === "expired") {
-              await cache.storage.removeItem(cacheKey);
-            }
-            // Past `ttl` the entry survives as "stale" for `staleTtl`, which is
-            // only good enough when we cannot reach the server anyway.
-            const mayUseStale =
-              isOffline || this.hydratorState.value?.mode === "LOAD_CACHE";
-            if (
-              cacheEntry &&
-              (freshness === "fresh" || (mayUseStale && freshness === "stale"))
-            ) {
-              debugCall(true, true);
-              const hydratorState = this.hydratorState.value;
-              if (hydratorState?.mode === "LOAD_CACHE") {
-                this.hydratorState.value = {
-                  ...hydratorState,
-                  cachedCallsDone: [
-                    ...hydratorState.cachedCallsDone,
-                    eventConsoleString,
-                  ],
-                };
-              } else {
-                this.countHydratedCall(eventConsoleString);
-              }
-              return cacheEntry.data as any;
-            }
-          }
-
-          socket!.on("connect_error", (e) => {
-            isOffline = true;
-
-            this.onConnectError(
-              e.message === "websocket error"
-                ? {
-                    message: "offline_no_cache",
-                    name: "offline_no_cache",
-                  }
-                : e,
-              namespaceName,
-              eventName,
-            );
-          });
-
-          await debugCall();
-          const data = await socket!.emitWithAck(eventName, ...args);
-
-          if (data && typeof data === "object" && "error" in data) {
-            throw new SocketCallError(namespaceName, eventName, data);
-          }
-          await debugCall(true);
-          if (cache && cacheKey) {
-            try {
-              await cache.storage.setItem(cacheKey, {
-                data,
-                createdAt: Date.now(),
-                ttl: resolveDuration(cache.ttl, eventName, args),
-                staleTtl:
-                  cache.staleTtl === undefined
-                    ? undefined
-                    : resolveDuration(cache.staleTtl, eventName, args),
-              });
-            } catch (e) {
-              // e.g. a full localStorage: the call itself already succeeded.
-              console.warn(`${eventConsoleString} could not be cached`, e);
-            }
-          }
-          this.countHydratedCall(eventConsoleString);
-          return data;
-        };
+        return ackProperty({}, eventName);
       },
     });
   }

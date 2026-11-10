@@ -265,3 +265,46 @@ void ev(
   // @ts-expect-error the argument is absent, not of another type
   async (position, parentId: string) => `${position}:${parentId}`,
 );
+
+// 11. server-sent events: emit, rooms, broadcast and acks
+type AckEvents = {
+  showReminder: (message: string) => void;
+  askConfirmation: (question: string) => boolean;
+};
+declare const emitter: NamespaceProxyTarget<Socket, AckEvents>;
+
+// a plain emit does not wait for anything
+const fired: void = emitter.showReminder("hi");
+// @ts-expect-error the argument is still typed
+emitter._to("room")._except(["a", "b"])._volatile.showReminder(1);
+void fired;
+
+// an ack resolves to the listener's return type, once per client for a broadcast
+const single: Promise<boolean> = emitter._timeout(1000).askConfirmation("?");
+const many: Promise<boolean[]> = emitter._broadcast
+  ._timeout(1000)
+  .askConfirmation("?");
+const room: Promise<boolean[]> = emitter._namespace
+  ._to("room")
+  ._timeout(1000)
+  .askConfirmation("?");
+// @ts-expect-error a socket answers once
+const notMany: Promise<boolean[]> = emitter._timeout(1000).askConfirmation("?");
+// @ts-expect-error `_to` broadcasts, so the answers come back as an array
+const notSingle: Promise<boolean> = emitter
+  ._to("room")
+  ._timeout(1000)
+  .askConfirmation("?");
+void [single, many, room, notMany, notSingle];
+
+// server() returns a namespace emitter
+const { server: ackServer } = useSocketEvents<
+  (services: NamespaceProxyTarget<Socket, AckEvents>) => {},
+  AckEvents
+>("/ack", { listenEvents: () => ({}), middlewares: [] });
+declare const io: Parameters<typeof ackServer>[0];
+const fromServer: Promise<boolean[]> = ackServer(io)
+  ._to("user:1")
+  ._timeout(1000)
+  .askConfirmation("?");
+void fromServer;
