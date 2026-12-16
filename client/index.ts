@@ -413,7 +413,11 @@ export class SocketClient {
     // Kept here so that listeners assigned before the socket exists are not lost.
     const listeners = new Map<string, (...args: unknown[]) => Promise<void>>();
 
-    const connect = () => {
+    const connect = (): Socket => {
+      if (socket?.active) {
+        return socket;
+      }
+      socket?.disconnect();
       logger.info(
         `connecting to ${namespaceName} at ${new Date().toISOString()}`,
       );
@@ -458,6 +462,7 @@ export class SocketClient {
       for (const [event, listener] of listeners) {
         socket.on(event, listener);
       }
+      return socket;
     };
 
     const disconnect = () => {
@@ -488,9 +493,8 @@ export class SocketClient {
       args: unknown[],
       flags: CallFlags<Events>,
     ) => {
-      if (!socket) {
-        connect();
-      }
+      // `_disconnect()` may run while the call awaits the cache or the token.
+      const callSocket = socket ?? connect();
       const startTime = Date.now();
 
       const shortEventConsoleString =
@@ -562,8 +566,10 @@ export class SocketClient {
           // `timeout()` flags the socket itself: it must be followed by the
           // emit in the same tick, before another call can consume the flag.
           data = await (flags.timeout === undefined
-            ? socket!.emitWithAck(eventName, ...args)
-            : socket!.timeout(flags.timeout).emitWithAck(eventName, ...args));
+            ? callSocket.emitWithAck(eventName, ...args)
+            : callSocket
+                .timeout(flags.timeout)
+                .emitWithAck(eventName, ...args));
         } catch (e) {
           // A disconnection rejects timed calls too, with another message.
           if (
@@ -631,10 +637,7 @@ export class SocketClient {
         get: (_, eventName) =>
           isEventName(eventName)
             ? (...args: unknown[]) => {
-                if (!socket) {
-                  connect();
-                }
-                socket!.volatile.emit(eventName, ...args);
+                (socket ?? connect()).volatile.emit(eventName, ...args);
               }
             : undefined,
       },

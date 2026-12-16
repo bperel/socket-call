@@ -983,6 +983,60 @@ describe("SocketClient", () => {
       expect(handlerOf(namespace._socket, "showReminder")).toHaveLength(1);
     });
 
+    it("should keep an active socket on a second _connect()", () => {
+      const namespace = socketClient.addNamespace<
+        ClientEvents,
+        { showReminder: (message: string) => void }
+      >("test-namespace");
+      namespace.showReminder = () => {};
+      namespace._connect();
+      const first = namespace._socket as any;
+      first.active = true;
+
+      namespace._connect();
+
+      expect(namespace._socket).toBe(first);
+      expect(first.disconnect).not.toHaveBeenCalled();
+      expect(handlerOf(first, "showReminder")).toHaveLength(1);
+    });
+
+    it("should replace an inactive socket on _connect()", () => {
+      const namespace = socketClient.addNamespace<
+        ClientEvents,
+        { showReminder: (message: string) => void }
+      >("test-namespace");
+      namespace.showReminder = () => {};
+      namespace._connect();
+      const first = namespace._socket!;
+
+      namespace._connect();
+
+      expect(first.disconnect).toHaveBeenCalled();
+      expect(namespace._socket).not.toBe(first);
+      expect(handlerOf(namespace._socket, "showReminder")).toHaveLength(1);
+    });
+
+    it("should emit on the call's socket when disconnected while awaiting the token", async () => {
+      let resolveToken!: (token: string) => void;
+      const namespace = socketClient.addNamespace<ClientEvents>(
+        "test-namespace",
+        {
+          session: {
+            getToken: () =>
+              new Promise<string>((resolve) => (resolveToken = resolve)),
+          },
+        },
+      );
+
+      const pending = namespace.testEvent("arg1");
+      const first = namespace._socket!;
+      namespace._disconnect();
+      resolveToken("token");
+
+      expect(await pending).toEqual({ data: "test" });
+      expect(first.emitWithAck).toHaveBeenCalledWith("testEvent", "arg1");
+    });
+
     it("should not report a disconnection as a timeout", async () => {
       const disconnected = new Error("socket has been disconnected");
       mock.module("socket.io-client", () => ({
