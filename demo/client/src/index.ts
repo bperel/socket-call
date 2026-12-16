@@ -15,7 +15,10 @@ const user = socket.addNamespace<UserEmitEvents, UserListenEvents>(
 );
 
 const log = (message: string) => {
-  document.getElementById("messages")!.innerHTML += `${message}<br />`;
+  // As text: broadcast messages carry other users' input.
+  document
+    .getElementById("messages")!
+    .append(message, document.createElement("br"));
 };
 
 document.getElementById("login-form")!.addEventListener("submit", (e) => {
@@ -46,6 +49,10 @@ document.getElementById("run-process")!.addEventListener("click", () => {
   user.runProcess();
 });
 
+document.getElementById("delete-account")!.addEventListener("click", () => {
+  user.deleteAccount().then(log);
+});
+
 user._connect();
 
 user.showReminder = (message) => {
@@ -61,3 +68,10 @@ user.showProgress = (id) => {
 user.showProgressEnd = (id) => {
   log(`Process ended: ${id}`);
 };
+
+user.userLoggedIn = (username) => {
+  log(`${username} logged in from another tab`);
+};
+
+// The return value is sent back to the server, which is awaiting it
+user.askConfirmation = (question) => window.confirm(question);

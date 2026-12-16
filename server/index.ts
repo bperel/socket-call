@@ -26,71 +26,146 @@ type EventsMap = {
   [event: string]: (...args: any[]) => any;
 };
 
+/** `_`-prefixed names are the emitters' own properties, and `then` would make them thenables, so no event may use one. */
+type WithoutReservedNames = { [K in `_${string}`]?: never } & {
+  then?: never;
+};
+
 type ServerSentEndEvents<Events extends { [event: string]: any }> = {
   [K in keyof Events & string as `${K}End`]: Events[K];
 };
 
-type NamespaceProxyTargetInternal<Socket> = {
-  _socket: Socket;
+type Room = string;
+
+/** Server-sent events, emitted without waiting for an answer. */
+type FireAndForget<EmitEvents extends EventsMap> = {
+  [K in keyof EmitEvents]: (...args: Parameters<EmitEvents[K]>) => void;
 };
+
+/**
+ * Server-sent events that wait for the client listener's return value. A
+ * broadcast collects one answer per client.
+ */
+export type AckEmitter<
+  EmitEvents extends EventsMap,
+  Broadcast extends boolean,
+> = {
+  [K in keyof EmitEvents]: (
+    ...args: Parameters<EmitEvents[K]>
+  ) => Promise<
+    Broadcast extends true
+      ? Awaited<ReturnType<EmitEvents[K]>>[]
+      : Awaited<ReturnType<EmitEvents[K]>>
+  >;
+};
+
+type Emitter<
+  EmitEvents extends EventsMap,
+  Broadcast extends boolean,
+> = FireAndForget<EmitEvents> & {
+  _to: (room: Room | Room[]) => BroadcastEmitter<EmitEvents>;
+  _except: (room: Room | Room[]) => BroadcastEmitter<EmitEvents>;
+  _volatile: Emitter<EmitEvents, Broadcast>;
+  /** Rejects if the answer (every answer, for a broadcast) takes longer than `ms`. */
+  _timeout: (ms: number) => AckEmitter<EmitEvents, Broadcast>;
+};
+
+export type SocketEmitter<EmitEvents extends EventsMap> = Emitter<
+  EmitEvents,
+  false
+>;
+export type BroadcastEmitter<EmitEvents extends EventsMap> = Emitter<
+  EmitEvents,
+  true
+>;
 
 export type NamespaceProxyTarget<
   Socket,
   EmitEvents extends EventsMap,
-> = EmitEvents & NamespaceProxyTargetInternal<Socket>;
+> = SocketEmitter<EmitEvents> & {
+  _socket: Socket;
+  /** Every socket of the namespace except this one. */
+  _broadcast: BroadcastEmitter<EmitEvents>;
+  /** Every socket of the namespace, this one included. */
+  _namespace: BroadcastEmitter<EmitEvents>;
+};
 
-const getProxy = <S extends Socket, EmitEvents extends EventsMap>(socket: S) =>
-  new Proxy({} as NamespaceProxyTarget<S, EmitEvents>, {
-    get: <
-      EventNameOrSpecialProperty extends
-        "_socket" | (keyof EmitEvents & string),
-    >(
-      _: never,
-      prop: EventNameOrSpecialProperty,
-    ): EventNameOrSpecialProperty extends "_socket"
-      ? typeof socket
-      : (
-          ...args: Parameters<EmitEvents[EventNameOrSpecialProperty]>
-        ) => boolean => {
-      if (prop === "_socket") {
-        return socket as any; // TODO improve typing
-      }
-      return ((...args: any[]) => socket.emit(prop, ...args)) as any; // TODO improve typing
+/** What a socket.io `Socket`, `Namespace` and `BroadcastOperator` have in common. */
+type Operator = {
+  to: (room: Room | Room[]) => Operator;
+  except: (room: Room | Room[]) => Operator;
+  readonly volatile: Operator;
+  timeout: (ms: number) => {
+    emitWithAck: (event: string, ...args: unknown[]) => Promise<unknown>;
+  };
+  emit: (event: string, ...args: unknown[]) => unknown;
+};
+
+/** Keeps the proxies from being mistaken for thenables or iterables. */
+const isEventName = (prop: string | symbol): prop is string =>
+  typeof prop === "string" && prop !== "then";
+
+// `resolve` runs at emit time: `socket.volatile`/`timeout()` flag the socket itself, so an early resolve leaks them into the next emit.
+const createEmitter = (
+  resolve: () => Operator,
+  extras: Record<string, unknown> = {},
+): unknown =>
+  new Proxy(
+    {},
+    {
+      get: (_, prop) => {
+        if (!isEventName(prop)) {
+          return undefined;
+        }
+        if (Object.hasOwn(extras, prop)) {
+          return extras[prop];
+        }
+        switch (prop) {
+          case "_to":
+            return (room: Room | Room[]) =>
+              createEmitter(() => resolve().to(room));
+          case "_except":
+            return (room: Room | Room[]) =>
+              createEmitter(() => resolve().except(room));
+          case "_volatile":
+            return createEmitter(() => resolve().volatile);
+          case "_timeout":
+            return (ms: number) =>
+              new Proxy(
+                {},
+                {
+                  get: (_, event) =>
+                    isEventName(event)
+                      ? (...args: unknown[]) =>
+                          resolve()
+                            .timeout(ms)
+                            .emitWithAck(event, ...args)
+                      : undefined,
+                },
+              );
+        }
+        return (...args: unknown[]) => {
+          resolve().emit(prop, ...args);
+        };
+      },
     },
-  });
+  );
+
+/** The `services` that handlers receive, built for any socket: to reuse handlers outside of a socket event. */
+export const getSocketServices = <
+  S extends Socket,
+  EmitEvents extends EventsMap,
+>(
+  socket: S,
+) =>
+  createEmitter(() => socket as unknown as Operator, {
+    _socket: socket,
+    _broadcast: createEmitter(() => socket.broadcast as unknown as Operator),
+    _namespace: createEmitter(() => socket.nsp as unknown as Operator),
+  }) as NamespaceProxyTarget<S, EmitEvents>;
 
 export type ServerSentStartEndEvents<Events extends { [event: string]: any }> =
   Events & ServerSentEndEvents<Events>;
-
-export type EmitTarget = {
-  emit: (event: string, ...args: any[]) => unknown;
-};
-
-/**
- * Build a typed proxy that emits server-sent events through any
- * {@link EmitTarget}, without needing a live client connection. Use it to emit
- * from HTTP handlers, background workers, or any code that has an `io`/emitter
- * but no per-socket `services` object.
- *
- * Pass an optional `socket` to also expose it as `_socket` on the returned
- * proxy — useful when handlers reused across a socket path and an out-of-band
- * path (e.g. an HTTP upload) read state from `_socket.data`. When provided, the
- * return type gains `_socket` via {@link NamespaceProxyTarget}.
- */
-export const getServerSentEvents = <EmitEvents extends EventsMap, S = never>(
-  target: EmitTarget,
-  socket?: S,
-): [S] extends [never] ? EmitEvents : NamespaceProxyTarget<S, EmitEvents> =>
-  new Proxy({} as EmitEvents, {
-    get: <EventName extends keyof EmitEvents & string>(
-      _: never,
-      prop: EventName | "_socket",
-    ) =>
-      socket !== undefined && prop === "_socket"
-        ? socket
-        : (...args: Parameters<EmitEvents[EventName]>) =>
-            target.emit(prop, ...args),
-  }) as [S] extends [never] ? EmitEvents : NamespaceProxyTarget<S, EmitEvents>;
 
 type Issue = { message: string; path?: readonly unknown[] };
 
@@ -133,31 +208,33 @@ const toErrorPayload = (e: unknown): EventErrorPayload =>
 export const useSocketEvents = <
   ListenEvents extends (
     services: NamespaceProxyTarget<Socket, EmitEvents>,
-  ) => AsyncEventsMap,
-  EmitEvents extends EventsMap = EventsMap,
+  ) => AsyncEventsMap & WithoutReservedNames,
+  EmitEvents extends EventsMap & WithoutReservedNames = EventsMap &
+    WithoutReservedNames,
 >(
   endpoint: Parameters<Server["of"]>[0],
   options: {
     listenEvents: ListenEvents;
     /** Called for every handler failure, before the error payload is acked. */
     onEventError?: (eventName: string, error: unknown) => void;
-    middlewares: ((
+    middlewares?: ((
       services: NamespaceProxyTarget<Socket, EmitEvents>,
       next: (err?: ExtendedError) => void,
     ) => void)[];
   },
 ) => ({
-  server: (io: Server) => {
+  /** Wires the namespace, and returns an emitter for use outside of any handler. */
+  server: (io: Server): BroadcastEmitter<EmitEvents> => {
     const namespace = io.of(endpoint);
-    for (const middleware of options?.middlewares ?? []) {
+    for (const middleware of options.middlewares ?? []) {
       namespace.use((socket, next) => {
-        middleware(getProxy<typeof socket, EmitEvents>(socket), next);
+        middleware(getSocketServices<typeof socket, EmitEvents>(socket), next);
       });
     }
 
     namespace.on("connection", (socket) => {
       const socketEventImplementations = options.listenEvents(
-        getProxy<typeof socket, EmitEvents>(socket),
+        getSocketServices<typeof socket, EmitEvents>(socket),
       );
       for (const eventName in socketEventImplementations) {
         socket.on(eventName, async (...args: unknown[]) => {
@@ -186,9 +263,15 @@ export const useSocketEvents = <
         });
       }
     });
+
+    return createEmitter(
+      () => namespace as unknown as Operator,
+    ) as BroadcastEmitter<EmitEvents>;
   },
   client: {
     emitEvents: {} as ReturnType<ListenEvents>,
+    listenEvents: {} as EmitEvents,
+    /** @deprecated Renamed to `listenEvents`. */
     listenEventsInterfaces: {} as EmitEvents,
   },
 });

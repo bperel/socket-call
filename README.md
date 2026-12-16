@@ -50,16 +50,13 @@ type UserServices = NamespaceProxyTarget<
 
 const { client, server } = useSocketEvents<
   typeof listenEvents,
-  UserServerSentEvents,
-  Record<string, never>,
-  SessionData
+  UserServerSentEvents
 >("/user", {
   listenEvents,
-  middlewares: [],
 });
 
 export type ClientEmitEvents = (typeof client)["emitEvents"];
-export type ClientListenEvents = (typeof client)["listenEventsInterfaces"];
+export type ClientListenEvents = (typeof client)["listenEvents"];
 ```
 
 #### Runtime validation
@@ -165,6 +162,149 @@ user.showServerMessage = (message) => {
 };
 ```
 
+Listeners can be assigned before or after the connection is made. Assigning
+again replaces the previous listener, and assigning `undefined` removes it.
+
+Names starting with `_` belong to socket-call (`_socket`, `_timeout`, …), and
+`then` would make namespaces look like promises, so neither side may use one as
+an event name: it is a compile error.
+
+#### Connection
+
+A namespace connects on its first call, or on `_connect()`; `_disconnect()`
+closes it, and the next call or `_connect()` reconnects with the same
+listeners. Calls still waiting for an answer without a `_timeout` never settle
+once disconnected.
+
+Options passed to socket.io's `io()` go in `socketOptions`, for every namespace
+or for one, and are merged over socket-call's defaults (`timeout: 1000`,
+`transports: ["websocket"]`, `multiplex: false`):
+
+```typescript
+const socket = new SocketClient("http://localhost:3000", {
+  socketOptions: { path: "/api/socket.io", reconnectionDelayMax: 10_000 },
+  logger: {
+    debug: () => {},
+    info: () => {},
+    warn: console.warn,
+    error: console.error,
+  },
+});
+const user = socket.addNamespace<UserEmitEvents, UserListenEvents>("/user", {
+  socketOptions: { transports: ["websocket", "polling"] },
+  onConnectError: (error, namespace, eventName) => {},
+  onConnected: (namespace) => {},
+});
+```
+
+`logger` receives the client's output, which goes to `console` by default: pass
+one with no-op methods to silence it. `onConnectError` and `onConnected` can
+also be set on the client for all of its namespaces
+(`socket.onConnectError = …`); a namespace's own replaces them. When a call that
+could not be served from the cache is waiting while the connection fails,
+`onConnectError` receives an `offline_no_cache` error and that call's event
+name.
+
+#### Fire-and-forget, timeouts and volatile
+
+Every call waits for the server's answer, but nothing forces the caller to: to
+fire and forget, call the event without `await`. Add a `.catch` if the event can
+answer with an error, or it surfaces as an unhandled rejection:
+
+```typescript
+user.runProcess().catch(() => {});
+```
+
+A call whose answer is lost would never settle. `_timeout(ms)` makes it reject
+with a `SocketCallError` whose `error` is `TIMEOUT` (exported as
+`TIMEOUT_ERROR`), which joins the typed rejection:
+
+```typescript
+await user._timeout(5000).login(username, password);
+```
+
+`_volatile` emits without waiting for an answer, and lets socket.io drop the
+event when the connection is not ready — for frequent, disposable updates:
+
+```typescript
+user._volatile.cursorMoved(x, y); // returns nothing
+```
+
+`_timeout` and `_cache` (see [Caching](#caching)) chain in any order:
+`user._timeout(5000)._cache(false).getProfile(1)`.
+
+#### Broadcasting and rooms
+
+On the server, `services` emits to the socket that made the call. Its modifiers
+mirror socket.io's, and chain:
+
+```typescript
+const listenEvents = (services: UserServices) => ({
+  joinRoom: async (room: string) => {
+    services._socket.join(room);
+    services._to(room).showServerMessage("Someone joined"); // the room, except this socket
+  },
+  login: async (username: string) => {
+    services._broadcast.showServerMessage(`${username} is here`); // everyone else
+    services._namespace.showServerMessage("Hello all"); // everyone, this socket included
+    services._to("admins")._except("muted")._volatile.showServerMessage("…");
+    return `You are now logged in ${username}!`;
+  },
+});
+```
+
+`server(io)` returns the same emitter for the whole namespace, to emit from
+outside of any handler, for instance from an HTTP route:
+
+```typescript
+const userNamespace = server(io);
+userNamespace._to(`user:${id}`).showServerMessage("Your export is ready");
+```
+
+To run handlers outside of a socket event — an HTTP upload reusing the logic
+of an event, say — `getSocketServices(socket)` builds the `services` a
+connection would get, from a socket you looked up:
+
+```typescript
+const socket = io.of("/user").sockets.get(socketId)!;
+await listenEvents(getSocketServices(socket)).importFile(file);
+```
+
+#### Server → client acks
+
+A server-sent event that declares a return type waits for an answer: the client
+listener's return value. Waiting requires `_timeout(ms)`, and a broadcast
+resolves to one answer per client:
+
+```typescript
+// server
+type UserServerSentEvents = {
+  askConfirmation: (question: string) => boolean;
+};
+
+const listenEvents = (services: UserServices) => ({
+  deleteAccount: async () => {
+    const confirmed = await services._timeout(30_000).askConfirmation("Sure?");
+    //    ^ boolean
+    const votes = await services._namespace
+      ._timeout(5000)
+      .askConfirmation("Vote?");
+    //    ^ boolean[]
+  },
+});
+```
+
+```typescript
+// client
+user.askConfirmation = async (question) => window.confirm(question);
+```
+
+The promise rejects when the timeout elapses, which is also what happens when a
+client listener throws: its error is logged client-side and no answer is sent.
+
+`serverSideEmit`, `fetchSockets`, `disconnectSockets` and the other socket.io
+calls have no wrapper: use `services._socket` for them.
+
 #### Caching
 
 Event responses can be cached per namespace. A cache needs a `storage` and a
@@ -204,11 +344,21 @@ event:
 const ttl = (event: string) => (event === "getProfile" ? 60_000 : 5_000);
 ```
 
-Pass `{ disableCache: true }` as an extra last argument to bypass the cache for a
-single call — the argument is stripped before the event is sent:
+`_cache(…)` overrides these settings for a single call. `false` bypasses the
+cache; an object takes the same keys as the namespace `cache` option, each of
+them optional, and is merged over it:
 
 ```typescript
-await user.getProfile(1, { disableCache: true });
+await user._cache(false).getProfile(1);
+await user._cache({ ttl: 60_000 }).getProfile(1);
+// a namespace configured without a cache can still cache one call
+await user._cache({ storage, ttl: 60_000 }).getProfile(1);
+```
+
+To never cache some events of a namespace, pass `disableCache`:
+
+```typescript
+cache: { storage, ttl, disableCache: (event) => event === "getNotifications" },
 ```
 
 A storage is anything implementing `SocketCacheStorage` (`getItem`, `setItem`
@@ -255,3 +405,28 @@ const ongoingCalls = useSyncExternalStore(
 // Svelte: stores are used as-is
 const ongoingCalls = user._ongoingCalls; // then `$ongoingCalls` in markup
 ```
+
+#### Upgrading to 0.13
+
+- The trailing `{ disableCache: true }` argument is gone: an event's last argument
+  is now always sent as-is. Replace `user.getProfile(1, { disableCache: true })`
+  with `user._cache(false).getProfile(1)`.
+- `session.clearSession` and `session.sessionExists` are gone: they were never
+  called. `session` only takes `getToken`.
+- Cache entries left behind by axios-cache-interceptor (before 0.12) are no
+  longer recognized: clear the cache storage when upgrading from an older
+  version.
+- `onConnectError` is now called once per connection error, rather than once
+  more for every call made so far.
+- `getServerSentEvents` is removed. To emit from outside of a handler, use the
+  emitter returned by `server(io)`: `getServerSentEvents(io.of("/user").to(room))`
+  becomes `server(io)._to(room)`. To call handlers with a socket's `_socket`,
+  use `getSocketServices(socket)`, which builds the full `services` (rooms,
+  broadcast, acks) rather than a plain emitter. The `EmitTarget` type is removed
+  with it.
+- `client.listenEventsInterfaces` is renamed to `client.listenEvents`; the old
+  name still works but is deprecated.
+- `middlewares` is optional.
+- Client listeners of server-sent events are now optional properties, and
+  server-sent events may declare a return type (see
+  [Server → client acks](#server--client-acks)).

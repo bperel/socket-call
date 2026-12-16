@@ -21,6 +21,9 @@ type UserServerSentLongRunningEvents = {
 type UserServerSentEvents =
   ServerSentStartEndEvents<UserServerSentLongRunningEvents> & {
     showReminder: (message: string) => void;
+    userLoggedIn: (username: string) => void;
+    // A return type makes the event wait for the client listener's answer
+    askConfirmation: (question: string) => boolean;
   };
 
 const TOO_SHORT = "Username must be at least 3 characters long";
@@ -41,6 +44,8 @@ const listenEvents = (services: UserServices) => {
       console.log(
         `User ${username} logged in with a ${password.length}-character password`,
       );
+      // Every other connected client is told, not this one
+      services._broadcast.userLoggedIn(username);
       return `You are now logged in ${username}!`;
     }),
     otherLogin: async (username: string, password: string) => {
@@ -69,6 +74,14 @@ const listenEvents = (services: UserServices) => {
         );
       }, 5000);
     }),
+    deleteAccount: async () => {
+      const confirmed = await services
+        ._timeout(30_000)
+        .askConfirmation("Really delete your account?");
+      return confirmed
+        ? "Account deleted (not really, this is a demo)"
+        : "Deletion cancelled";
+    },
     runProcess: async () => {
       const processId = ~~(Math.random() * 1000);
       services.showProgress(processId);
@@ -89,9 +102,8 @@ const { client, server } = useSocketEvents<
   UserServerSentEvents
 >(namespaces.USER, {
   listenEvents,
-  middlewares: [],
 });
 
 export { client, server };
 export type ClientEmitEvents = (typeof client)["emitEvents"];
-export type ClientListenEvents = (typeof client)["listenEventsInterfaces"];
+export type ClientListenEvents = (typeof client)["listenEvents"];
