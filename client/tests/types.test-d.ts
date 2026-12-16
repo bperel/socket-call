@@ -168,3 +168,7 @@ client.addNamespace<{ _timeout: () => Promise<void> }>("/r");
 // @ts-expect-error server-sent events cannot use a reserved name either
 client.addNamespace<EntryEvents, { _socket: () => void }>("/r");
 client.addNamespace<{ under_score: () => Promise<void> }>("/r");
+// @ts-expect-error `then` would make the namespace a thenable
+client.addNamespace<{ then: () => Promise<void> }>("/r");
+// @ts-expect-error nor may a server-sent event be called `then`
+client.addNamespace<EntryEvents, { then: () => void }>("/r");

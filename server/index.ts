@@ -26,8 +26,10 @@ type EventsMap = {
   [event: string]: (...args: any[]) => any;
 };
 
-/** `_`-prefixed names are the emitters' own properties, so no event may use one. */
-type WithoutReservedNames = { [K in `_${string}`]?: never };
+/** `_`-prefixed names are the emitters' own properties, and `then` would make them thenables, so no event may use one. */
+type WithoutReservedNames = { [K in `_${string}`]?: never } & {
+  then?: never;
+};
 
 type ServerSentEndEvents<Events extends { [event: string]: any }> = {
   [K in keyof Events & string as `${K}End`]: Events[K];

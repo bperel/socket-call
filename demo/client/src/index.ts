@@ -15,7 +15,10 @@ const user = socket.addNamespace<UserEmitEvents, UserListenEvents>(
 );
 
 const log = (message: string) => {
-  document.getElementById("messages")!.innerHTML += `${message}<br />`;
+  // As text: broadcast messages carry other users' input.
+  document
+    .getElementById("messages")!
+    .append(message, document.createElement("br"));
 };
 
 document.getElementById("login-form")!.addEventListener("submit", (e) => {

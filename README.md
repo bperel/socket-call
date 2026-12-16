@@ -165,8 +165,9 @@ user.showServerMessage = (message) => {
 Listeners can be assigned before or after the connection is made. Assigning
 again replaces the previous listener, and assigning `undefined` removes it.
 
-Names starting with `_` belong to socket-call (`_socket`, `_timeout`, …), so
-neither side may use one as an event name: it is a compile error.
+Names starting with `_` belong to socket-call (`_socket`, `_timeout`, …), and
+`then` would make namespaces look like promises, so neither side may use one as
+an event name: it is a compile error.
 
 #### Connection
 

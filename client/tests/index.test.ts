@@ -59,6 +59,27 @@ const freshEntry = (data: unknown): SocketCacheEntry => ({
   ttl: 60_000,
 });
 
+/** A socket whose calls each wait for `answer(i)`, i being the call's position. */
+const mockDeferredSocket = () => {
+  const answers: ((data: unknown) => void)[] = [];
+  mock.module("socket.io-client", () => ({
+    io: jest.fn(() => {
+      const socket = {
+        on: jest.fn(() => socket),
+        onAny: jest.fn(() => socket),
+        emitWithAck: jest.fn(
+          () => new Promise((resolve) => answers.push(resolve)),
+        ),
+      };
+      return socket;
+    }),
+  }));
+  return {
+    answer: (i: number) => answers[i]({ data: "test" }),
+    tick: () => new Promise((resolve) => setTimeout(resolve, 0)),
+  };
+};
+
 describe("SocketClient", () => {
   let socketClient: SocketClient;
 
@@ -165,6 +186,26 @@ describe("SocketClient", () => {
       await namespace.testEvent("arg1");
 
       expect(snapshots).toEqual([[], ['testEvent("arg1")'], []]);
+    });
+
+    it("should keep an identical call listed until it is answered too", async () => {
+      const { answer, tick } = mockDeferredSocket();
+      const namespace = new SocketClient(
+        "http://test.com/",
+      ).addNamespace<ClientEvents>("test-namespace");
+
+      const first = namespace.testEvent("arg1");
+      const second = namespace.testEvent("arg1");
+      await tick();
+      answer(0);
+      await first;
+
+      expect(namespace._ongoingCalls.value).toEqual(['testEvent("arg1")']);
+
+      answer(1);
+      await second;
+
+      expect(namespace._ongoingCalls.value).toEqual([]);
     });
   });
 
@@ -961,6 +1002,40 @@ describe("SocketClient", () => {
           "testEvent",
         );
       });
+    });
+
+    it("should name the latest pending call when an earlier namesake was answered", async () => {
+      const onConnectError = jest.fn();
+      const { answer, tick } = mockDeferredSocket();
+      const namespace = new SocketClient(
+        "http://test.com/",
+      ).addNamespace<ClientEvents>("test-namespace", { onConnectError });
+
+      const first = namespace.testEvent("a1");
+      void namespace.failingEvent("b");
+      void namespace.testEvent("a2");
+      await tick();
+      answer(0);
+      await first;
+      handlerOf(namespace._socket, "connect_error")[0](
+        new Error("websocket error"),
+      );
+
+      expect(onConnectError).toHaveBeenCalledWith(
+        { message: "offline_no_cache", name: "offline_no_cache" },
+        "test-namespace",
+        "testEvent",
+      );
+    });
+
+    it("should connect a socket created with autoConnect: false", () => {
+      const namespace = new SocketClient("http://test.com/", {
+        socketOptions: { autoConnect: false },
+      }).addNamespace<ClientEvents>("test-namespace");
+
+      namespace._connect();
+
+      expect(namespace._socket!.connect).toHaveBeenCalled();
     });
 
     it("should disconnect, then reconnect with the same listeners", () => {

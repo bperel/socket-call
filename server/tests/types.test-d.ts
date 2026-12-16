@@ -322,6 +322,10 @@ useSocketEvents<() => { _timeout: () => Promise<string> }>("/b", {
 useSocketEvents<() => {}, { _socket: () => void }>("/c", {
   listenEvents: () => ({}),
 });
+// @ts-expect-error `then` would make the emitters thenables
+useSocketEvents<() => {}, { then: () => void }>("/d", {
+  listenEvents: () => ({}),
+});
 
 // 13. getSocketServices builds the same services as a connection does
 declare const socket: Socket;

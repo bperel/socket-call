@@ -181,8 +181,10 @@ export type CacheHydratorState = {
 
 type StringKeyOf<T> = keyof T & string;
 
-/** `_`-prefixed names are the namespace's own properties, so no event may use one. */
-type WithoutReservedNames = { [K in `_${string}`]?: never };
+/** `_`-prefixed names are the namespace's own properties, and `then` would make it a thenable, so no event may use one. */
+type WithoutReservedNames = { [K in `_${string}`]?: never } & {
+  then?: never;
+};
 
 export type Logger = Pick<Console, "debug" | "info" | "warn" | "error">;
 
@@ -407,8 +409,8 @@ export class SocketClient {
 
     const ongoingCalls = createStore<string[]>([]);
 
-    // Calls that went past the cache, for `onConnectError` to name the one left without data.
-    const networkCalls: string[] = [];
+    // One object per call past the cache, so `onConnectError` can name the latest one still waiting.
+    const networkCalls: { eventName: string }[] = [];
 
     // Kept here so that listeners assigned before the socket exists are not lost.
     const listeners = new Map<string, (...args: unknown[]) => Promise<void>>();
@@ -446,7 +448,7 @@ export class SocketClient {
         })
         .on("connect_error", (e) => {
           isOffline = true;
-          const eventName = networkCalls.at(-1);
+          const eventName = networkCalls.at(-1)?.eventName;
           (namespaceOptions.onConnectError ?? this.onConnectError)(
             eventName && e.message === "websocket error"
               ? { message: "offline_no_cache", name: "offline_no_cache" }
@@ -461,6 +463,10 @@ export class SocketClient {
         });
       for (const [event, listener] of listeners) {
         socket.on(event, listener);
+      }
+      // The namespace already connects lazily, on its first call or `_connect()`.
+      if (socketOptions.autoConnect === false) {
+        socket.connect();
       }
       return socket;
     };
@@ -558,7 +564,8 @@ export class SocketClient {
       }
 
       ongoingCalls.value = ongoingCalls.value.concat(shortEventConsoleString);
-      networkCalls.push(eventName);
+      const networkCall = { eventName };
+      networkCalls.push(networkCall);
       try {
         await debugCall();
         let data;
@@ -606,10 +613,14 @@ export class SocketClient {
         this.countHydratedCall(eventConsoleString);
         return data;
       } finally {
-        ongoingCalls.value = ongoingCalls.value.filter(
-          (ongoingCall) => ongoingCall !== shortEventConsoleString,
+        // Identical calls share a string: remove only this one's.
+        const ongoingIndex = ongoingCalls.value.indexOf(
+          shortEventConsoleString,
         );
-        networkCalls.splice(networkCalls.lastIndexOf(eventName), 1);
+        ongoingCalls.value = ongoingCalls.value.filter(
+          (_, index) => index !== ongoingIndex,
+        );
+        networkCalls.splice(networkCalls.indexOf(networkCall), 1);
       }
     };
 
